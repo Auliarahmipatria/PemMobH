@@ -1,8 +1,10 @@
-import { useRef, useState } from "react";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import { useCallback, useEffect, useRef, useState } from "react";
 import * as ImagePicker from "expo-image-picker";
 import * as Location from "expo-location";
 import {
   ActivityIndicator,
+  AppState,
   Image,
   Modal,
   ScrollView,
@@ -20,10 +22,49 @@ import type { PriceReference } from "../services/productApi";
 import PickupMap from "./PickupMap";
 
 type ListingDraft = Omit<Product, "id" | "bidder">;
+type ListingFormDraft = {
+  name: string;
+  category: string;
+  condition: string;
+  startingPrice: string;
+};
+type DraftStatus = "loading" | "empty" | "saving" | "saved" | "restored" | "error";
+
+const EMPTY_LISTING_FORM_DRAFT: ListingFormDraft = {
+  name: "",
+  category: "",
+  condition: "",
+  startingPrice: "",
+};
+
+function hasDraftContent(draft: ListingFormDraft) {
+  return Object.values(draft).some((value) => value.trim().length > 0);
+}
+
+function parseListingFormDraft(value: unknown): ListingFormDraft | null {
+  if (!value || typeof value !== "object") return null;
+  const candidate = value as Record<string, unknown>;
+  if (
+    typeof candidate.name !== "string" ||
+    typeof candidate.category !== "string" ||
+    typeof candidate.condition !== "string" ||
+    typeof candidate.startingPrice !== "string"
+  ) {
+    return null;
+  }
+
+  return {
+    name: candidate.name.slice(0, 70),
+    category: candidate.category.slice(0, 35),
+    condition: candidate.condition.slice(0, 50),
+    startingPrice: candidate.startingPrice.slice(0, 20),
+  };
+}
 
 type CreateListingModalProps = {
   visible: boolean;
   sellerName: string;
+  draftOwnerId: string;
   onClose: () => void;
   onSubmit: (listing: ListingDraft) => void;
 };
@@ -31,6 +72,7 @@ type CreateListingModalProps = {
 export default function CreateListingModal({
   visible,
   sellerName,
+  draftOwnerId,
   onClose,
   onSubmit,
 }: CreateListingModalProps) {
@@ -38,6 +80,8 @@ export default function CreateListingModal({
   const [category, setCategory] = useState("");
   const [condition, setCondition] = useState("");
   const [startingPrice, setStartingPrice] = useState("");
+  const [draftHydrated, setDraftHydrated] = useState(false);
+  const [draftStatus, setDraftStatus] = useState<DraftStatus>("loading");
   const [imageUri, setImageUri] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [listingLoading, setListingLoading] = useState(false);
@@ -52,6 +96,133 @@ export default function CreateListingModal({
   const [locationError, setLocationError] = useState("");
   const addressRequestId = useRef(0);
   const locationRequestId = useRef(0);
+  const draftSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const draftHydratedRef = useRef(false);
+  const draftWriteQueue = useRef<Promise<void>>(Promise.resolve());
+  const currentDraftKey = useRef("");
+  const draftSnapshot = { name, category, condition, startingPrice };
+  const draftSnapshotRef = useRef<ListingFormDraft>(draftSnapshot);
+  draftSnapshotRef.current = draftSnapshot;
+
+  const safeDraftOwnerId = draftOwnerId.trim().replace(/[^a-zA-Z0-9_-]/g, "_") || "guest";
+  const draftStorageKey = `bidly_listing_draft_v1_${safeDraftOwnerId}`;
+  currentDraftKey.current = draftStorageKey;
+
+  const enqueueDraftWrite = useCallback((snapshot: ListingFormDraft, storageKey: string) => {
+    const write = draftWriteQueue.current.then(async () => {
+      try {
+        if (hasDraftContent(snapshot)) {
+          await AsyncStorage.setItem(storageKey, JSON.stringify(snapshot));
+        } else {
+          await AsyncStorage.removeItem(storageKey);
+        }
+
+        if (currentDraftKey.current === storageKey) {
+          setDraftStatus(hasDraftContent(snapshot) ? "saved" : "empty");
+        }
+      } catch {
+        if (currentDraftKey.current === storageKey) setDraftStatus("error");
+      }
+    });
+
+    draftWriteQueue.current = write.then(() => undefined, () => undefined);
+    return write;
+  }, []);
+
+  const persistDraftNow = useCallback(() => {
+    if (!draftHydratedRef.current) return;
+    if (draftSaveTimer.current) {
+      clearTimeout(draftSaveTimer.current);
+      draftSaveTimer.current = null;
+    }
+    void enqueueDraftWrite(draftSnapshotRef.current, draftStorageKey);
+  }, [draftStorageKey, enqueueDraftWrite]);
+
+  useEffect(() => {
+    let active = true;
+    draftHydratedRef.current = false;
+    setDraftHydrated(false);
+    setDraftStatus("loading");
+    draftSnapshotRef.current = EMPTY_LISTING_FORM_DRAFT;
+    setName("");
+    setCategory("");
+    setCondition("");
+    setStartingPrice("");
+
+    if (draftSaveTimer.current) {
+      clearTimeout(draftSaveTimer.current);
+      draftSaveTimer.current = null;
+    }
+
+    const restoreDraft = async () => {
+      try {
+        const storedDraft = await AsyncStorage.getItem(draftStorageKey);
+        if (!active) return;
+
+        const restored = storedDraft ? parseListingFormDraft(JSON.parse(storedDraft)) : null;
+        const nextDraft = restored ?? EMPTY_LISTING_FORM_DRAFT;
+        draftSnapshotRef.current = nextDraft;
+        setName(nextDraft.name);
+        setCategory(nextDraft.category);
+        setCondition(nextDraft.condition);
+        setStartingPrice(nextDraft.startingPrice);
+        setDraftStatus(restored && hasDraftContent(restored) ? "restored" : "empty");
+
+        if (storedDraft && !restored) {
+          await AsyncStorage.removeItem(draftStorageKey);
+        }
+      } catch {
+        if (!active) return;
+        draftSnapshotRef.current = EMPTY_LISTING_FORM_DRAFT;
+        setDraftStatus("error");
+      } finally {
+        if (active) {
+          draftHydratedRef.current = true;
+          setDraftHydrated(true);
+        }
+      }
+    };
+
+    void restoreDraft();
+    return () => {
+      active = false;
+      if (draftSaveTimer.current) {
+        clearTimeout(draftSaveTimer.current);
+        draftSaveTimer.current = null;
+      }
+      if (draftHydratedRef.current) {
+        void enqueueDraftWrite(draftSnapshotRef.current, draftStorageKey);
+      }
+    };
+  }, [draftStorageKey, enqueueDraftWrite]);
+
+  useEffect(() => {
+    const subscription = AppState.addEventListener("change", (nextState) => {
+      if (nextState === "background" || nextState === "inactive") {
+        persistDraftNow();
+      }
+    });
+    return () => subscription.remove();
+  }, [persistDraftNow]);
+
+  useEffect(() => {
+    if (!draftHydrated) return;
+
+    if (draftSaveTimer.current) clearTimeout(draftSaveTimer.current);
+    const snapshot = { name, category, condition, startingPrice };
+    setDraftStatus(hasDraftContent(snapshot) ? "saving" : "empty");
+    draftSaveTimer.current = setTimeout(() => {
+      draftSaveTimer.current = null;
+      void enqueueDraftWrite(snapshot, draftStorageKey);
+    }, 450);
+
+    return () => {
+      if (draftSaveTimer.current) {
+        clearTimeout(draftSaveTimer.current);
+        draftSaveTimer.current = null;
+      }
+    };
+  }, [name, category, condition, startingPrice, draftHydrated, draftStorageKey, enqueueDraftWrite]);
 
   const resetForm = () => {
     setName("");
@@ -73,9 +244,17 @@ export default function CreateListingModal({
   };
 
   const closeForm = () => {
+    persistDraftNow();
     priceRequest.current?.abort();
     listingRequest.current?.abort();
-    resetForm();
+    addressRequestId.current += 1;
+    locationRequestId.current += 1;
+    setError("");
+    setListingLoading(false);
+    setPriceLookupLoading(false);
+    setPriceLookupError("");
+    setLocationLoading(false);
+    setAddressLoading(false);
     onClose();
   };
 
@@ -274,7 +453,14 @@ export default function CreateListingModal({
         image: imageUri,
         pickupLocation: pickupLocation ?? undefined,
       });
-      closeForm();
+      if (draftSaveTimer.current) {
+        clearTimeout(draftSaveTimer.current);
+        draftSaveTimer.current = null;
+      }
+      draftSnapshotRef.current = EMPTY_LISTING_FORM_DRAFT;
+      await enqueueDraftWrite(EMPTY_LISTING_FORM_DRAFT, draftStorageKey);
+      resetForm();
+      onClose();
     } catch (requestError: unknown) {
       if (controller.signal.aborted) return;
       setError(
@@ -289,6 +475,15 @@ export default function CreateListingModal({
       }
     }
   };
+
+  const draftStatusText = {
+    loading: "Memuat draft dari perangkat ini...",
+    empty: "Teks draft tersimpan otomatis. Foto dan lokasi COD perlu dipilih lagi setelah aplikasi dibuka kembali.",
+    saving: "Menyimpan draft...",
+    saved: "Draft tersimpan otomatis di perangkat ini.",
+    restored: "Draft dipulihkan. Pilih kembali foto dan lokasi COD setelah aplikasi dibuka kembali.",
+    error: "Draft belum dapat disimpan. Perubahan mungkin tidak bertahan setelah aplikasi ditutup.",
+  }[draftStatus];
 
   return (
     <Modal
@@ -307,8 +502,13 @@ export default function CreateListingModal({
             <Text style={styles.subtitle}>
               Tambahkan detail dan foto barang yang akan dilelang.
             </Text>
+            <Text style={styles.draftStatus}>{draftStatusText}</Text>
 
-            <TouchableOpacity style={styles.photoButton} onPress={choosePhoto}>
+            <TouchableOpacity
+              disabled={!draftHydrated}
+              style={[styles.photoButton, !draftHydrated && styles.disabledButton]}
+              onPress={choosePhoto}
+            >
               {imageUri ? (
                 <Image source={{ uri: imageUri }} style={styles.photoPreview} />
               ) : (
@@ -321,10 +521,18 @@ export default function CreateListingModal({
             </TouchableOpacity>
 
             <View style={styles.photoActions}>
-              <TouchableOpacity style={styles.photoAction} onPress={choosePhoto}>
+              <TouchableOpacity
+                disabled={!draftHydrated}
+                style={[styles.photoAction, !draftHydrated && styles.disabledButton]}
+                onPress={choosePhoto}
+              >
                 <Text style={styles.photoActionText}>🖼️ Pilih dari Galeri</Text>
               </TouchableOpacity>
-              <TouchableOpacity style={styles.photoAction} onPress={takePhoto}>
+              <TouchableOpacity
+                disabled={!draftHydrated}
+                style={[styles.photoAction, !draftHydrated && styles.disabledButton]}
+                onPress={takePhoto}
+              >
                 <Text style={styles.photoActionText}>📷 Ambil Foto</Text>
               </TouchableOpacity>
             </View>
@@ -339,14 +547,14 @@ export default function CreateListingModal({
                 setPriceLookupError("");
               }}
               maxLength={70}
-              editable={!priceLookupLoading}
+              editable={draftHydrated && !priceLookupLoading}
             />
             <TouchableOpacity
-              disabled={name.trim().length < 2 || priceLookupLoading}
+              disabled={!draftHydrated || name.trim().length < 2 || priceLookupLoading}
               onPress={checkPriceReference}
               style={[
                 styles.priceLookupButton,
-                (name.trim().length < 2 || priceLookupLoading) && styles.disabledButton,
+                (!draftHydrated || name.trim().length < 2 || priceLookupLoading) && styles.disabledButton,
               ]}
             >
               {priceLookupLoading ? (
@@ -396,6 +604,7 @@ export default function CreateListingModal({
               value={category}
               onChangeText={setCategory}
               maxLength={35}
+              editable={draftHydrated}
             />
             <TextInput
               style={styles.input}
@@ -403,6 +612,7 @@ export default function CreateListingModal({
               value={condition}
               onChangeText={setCondition}
               maxLength={50}
+              editable={draftHydrated}
             />
             <TextInput
               style={styles.input}
@@ -410,6 +620,7 @@ export default function CreateListingModal({
               value={startingPrice}
               onChangeText={setStartingPrice}
               keyboardType="numeric"
+              editable={draftHydrated}
             />
 
             <View style={styles.pickupSection}>
@@ -418,9 +629,9 @@ export default function CreateListingModal({
                 Lokasi ini terlihat oleh pembeli. Pilih tempat umum jika tidak ingin membagikan alamat rumah.
               </Text>
               <TouchableOpacity
-                disabled={locationLoading}
+                disabled={!draftHydrated || locationLoading}
                 onPress={() => void useCurrentPickupLocation()}
-                style={[styles.locationButton, locationLoading && styles.disabledButton]}
+              style={[styles.locationButton, (!draftHydrated || locationLoading) && styles.disabledButton]}
               >
                 {locationLoading ? (
                   <ActivityIndicator size="small" color="#ff6b00" />
@@ -474,12 +685,15 @@ export default function CreateListingModal({
             {error ? <Text style={styles.error}>{error}</Text> : null}
 
             <Text style={styles.priceReferenceNote}>
-              Metadata listing dikirim dengan POST ke DummyJSON untuk latihan. Endpoint demo tidak menyimpan listing secara permanen; foto dan lokasi COD tetap hanya di aplikasi, sedangkan listing lokal hilang saat aplikasi dimulai ulang.
+              Metadata listing dikirim dengan POST ke DummyJSON untuk latihan. Teks draft tersimpan di perangkat ini; foto dan lokasi COD harus dipilih lagi setelah aplikasi dibuka kembali. Listing yang sudah diterbitkan tetap berupa data demo dan tidak tersimpan permanen.
             </Text>
 
             <TouchableOpacity
-              disabled={listingLoading}
-              style={[styles.submitButton, listingLoading && styles.disabledButton]}
+              disabled={!draftHydrated || listingLoading}
+              style={[
+                styles.submitButton,
+                (!draftHydrated || listingLoading) && styles.disabledButton,
+              ]}
               onPress={() => void publishListing()}
             >
               {listingLoading ? <ActivityIndicator size="small" color="#fff" /> : null}
@@ -488,7 +702,7 @@ export default function CreateListingModal({
               </Text>
             </TouchableOpacity>
             <TouchableOpacity style={styles.cancelButton} onPress={closeForm}>
-              <Text style={styles.cancelText}>BATAL</Text>
+              <Text style={styles.cancelText}>TUTUP (DRAFT TERSIMPAN)</Text>
             </TouchableOpacity>
           </ScrollView>
         </View>
@@ -525,6 +739,16 @@ const styles = StyleSheet.create({
     color: "#666",
     marginTop: 5,
     marginBottom: 16,
+  },
+  draftStatus: {
+    color: "#176b45",
+    backgroundColor: "#eef8f1",
+    borderRadius: 10,
+    fontSize: 12,
+    lineHeight: 17,
+    marginBottom: 12,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
   },
   photoButton: {
     height: 180,

@@ -361,6 +361,7 @@ export default function Index() {
       <CreateListingModal
         visible={showCreateListing}
         sellerName={username.trim() || email.split("@")[0] || "User"}
+        draftOwnerId={email.trim().toLowerCase() || username.trim().toLowerCase() || "guest"}
         onClose={() => setShowCreateListing(false)}
         onSubmit={addListing}
       />
