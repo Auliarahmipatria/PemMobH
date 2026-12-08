@@ -1,5 +1,5 @@
 import { router } from "expo-router";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -32,6 +32,7 @@ type BidInfo = {
 
 const API_URL = "https://dummyjson.com/products";
 const LIMIT = 6;
+const PAGE_SIZE = 6;
 const STORAGE_KEY = "bidly_last_fashion_electronic_ids";
 
 const FASHION_CATEGORIES = [
@@ -197,6 +198,7 @@ export default function ApiProductsSection() {
   const [status, setStatus] = useState<Status>("loading");
   const [allItems, setAllItems] = useState<ApiProduct[]>([]);
   const [randomItems, setRandomItems] = useState<ApiProduct[]>([]);
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const [search, setSearch] = useState("");
   const [message, setMessage] = useState("");
   const [errorKind, setErrorKind] = useState("");
@@ -212,9 +214,16 @@ export default function ApiProductsSection() {
 
   const controller = useRef<AbortController | null>(null);
 
-  const visibleItems = search.trim()
-    ? allItems.filter(item => matchesSearch(item, search))
-    : randomItems;
+  const visibleItems = useMemo(
+    () => search.trim()
+      ? allItems.filter(item => matchesSearch(item, search))
+      : randomItems,
+    [allItems, randomItems, search]
+  );
+  const displayedItems = useMemo(
+    () => visibleItems.slice(0, visibleCount),
+    [visibleItems, visibleCount]
+  );
 
   const getCurrentPrice = (product: ApiProduct) =>
     bids[product.id]?.amount ?? toRupiah(product.price);
@@ -225,28 +234,28 @@ export default function ApiProductsSection() {
   // Navigasi detail API, bukan detail Live Auction lama.
   
 
-const openProductDetail = (product: ApiProduct) => {
-  router.push({
-    pathname: "/product/[id]",
-    params: {
-      id: String(product.id),
-      source: "api",
-      title: product.title,
-      price: String(product.price),
-      thumbnail: product.thumbnail,
-      category: product.category,
-    },
-  });
-};
+  const openProductDetail = useCallback((product: ApiProduct) => {
+    router.push({
+      pathname: "/product/[id]",
+      params: {
+        id: String(product.id),
+        source: "api",
+        title: product.title,
+        price: String(product.price),
+        thumbnail: product.thumbnail,
+        category: product.category,
+      },
+    });
+  }, []);
 
 
 
-  const openBidModal = (product: ApiProduct) => {
+  const openBidModal = useCallback((product: ApiProduct) => {
     setSelectedProduct(product);
     setBidAmount("");
     setBidError("");
     setShowBid(true);
-  };
+  }, []);
 
   const submitBid = async () => {
     if (!selectedProduct) return;
@@ -311,6 +320,7 @@ const openProductDetail = (product: ApiProduct) => {
     setStatus("loading");
     setAllItems([]);
     setRandomItems([]);
+    setVisibleCount(PAGE_SIZE);
     setMessage("");
     setErrorKind("");
 
@@ -382,7 +392,10 @@ const openProductDetail = (product: ApiProduct) => {
           placeholder="Cari iPhone, laptop, sepatu, tas..."
           placeholderTextColor="#999"
           value={search}
-          onChangeText={setSearch}
+          onChangeText={(value) => {
+            setSearch(value);
+            setVisibleCount(PAGE_SIZE);
+          }}
           autoCapitalize="none"
           autoCorrect={false}
         />
@@ -461,69 +474,30 @@ const openProductDetail = (product: ApiProduct) => {
 
           {/* GRID KARTU PRODUK */}
           <View style={styles.productGrid}>
-            {visibleItems.map(item => (
-              <View
+            {displayedItems.map(item => (
+              <ApiProductCard
                 key={item.id}
-                style={[
-                  styles.card,
-                  {
-                    width: isDesktop ? "32%" : "100%"
-                  }
-                ]}
-              >
-                <TouchableOpacity
-                  onPress={() => openProductDetail(item)}
-                  activeOpacity={0.85}
-                  accessibilityRole="button"
-                >
-                  <View style={styles.imageContainer}>
-                    <Image
-                      source={{ uri: item.thumbnail }}
-                      style={styles.image}
-                      resizeMode="contain"
-                    />
-                  </View>
-
-                  <Text
-                    style={styles.productName}
-                    numberOfLines={2}
-                  >
-                    {item.title}
-                  </Text>
-                </TouchableOpacity>
-
-                <Text style={styles.verified}>
-                  ⭐ Seller Verified
-                </Text>
-
-                <Text style={styles.price}>
-                  {formatRupiah(getCurrentPrice(item))}
-                </Text>
-
-                <Text style={styles.bidder}>
-                  👥 {getBidderCount(item)} Bidder
-                </Text>
-
-                <TouchableOpacity
-                  style={styles.detailButton}
-                  onPress={() => openProductDetail(item)}
-                >
-                  <Text style={styles.buttonText}>
-                    LIHAT DETAIL
-                  </Text>
-                </TouchableOpacity>
-
-                <TouchableOpacity
-                  style={styles.bidButton}
-                  onPress={() => openBidModal(item)}
-                >
-                  <Text style={styles.buttonText}>
-                    BID SEKARANG
-                  </Text>
-                </TouchableOpacity>
-              </View>
+                product={item}
+                width={isDesktop ? "32%" : "100%"}
+                currentPrice={getCurrentPrice(item)}
+                bidderCount={getBidderCount(item)}
+                onOpenProductDetail={openProductDetail}
+                onOpenBidModal={openBidModal}
+              />
             ))}
           </View>
+
+          {displayedItems.length < visibleItems.length ? (
+            <TouchableOpacity
+              accessibilityRole="button"
+              style={styles.loadMore}
+              onPress={() => setVisibleCount(current => current + PAGE_SIZE)}
+            >
+              <Text style={styles.loadMoreText}>
+                Tampilkan {Math.min(PAGE_SIZE, visibleItems.length - displayedItems.length)} produk lagi
+              </Text>
+            </TouchableOpacity>
+          ) : null}
 
           {/* REFRESH */}
           <TouchableOpacity
@@ -616,6 +590,64 @@ const openProductDetail = (product: ApiProduct) => {
     </View>
   );
 }
+
+type ApiProductCardProps = {
+  product: ApiProduct;
+  width: "32%" | "100%";
+  currentPrice: number;
+  bidderCount: number;
+  onOpenProductDetail: (product: ApiProduct) => void;
+  onOpenBidModal: (product: ApiProduct) => void;
+};
+
+const ApiProductCard = memo(function ApiProductCard({
+  product,
+  width,
+  currentPrice,
+  bidderCount,
+  onOpenProductDetail,
+  onOpenBidModal,
+}: ApiProductCardProps) {
+  return (
+    <View style={[styles.card, { width }]}>
+      <TouchableOpacity
+        onPress={() => onOpenProductDetail(product)}
+        activeOpacity={0.85}
+        accessibilityRole="button"
+      >
+        <View style={styles.imageContainer}>
+          <Image
+            source={{ uri: product.thumbnail }}
+            style={styles.image}
+            resizeMode="contain"
+          />
+        </View>
+
+        <Text style={styles.productName} numberOfLines={2}>
+          {product.title}
+        </Text>
+      </TouchableOpacity>
+
+      <Text style={styles.verified}>⭐ Seller Verified</Text>
+      <Text style={styles.price}>{formatRupiah(currentPrice)}</Text>
+      <Text style={styles.bidder}>👥 {bidderCount} Bidder</Text>
+
+      <TouchableOpacity
+        style={styles.detailButton}
+        onPress={() => onOpenProductDetail(product)}
+      >
+        <Text style={styles.buttonText}>LIHAT DETAIL</Text>
+      </TouchableOpacity>
+
+      <TouchableOpacity
+        style={styles.bidButton}
+        onPress={() => onOpenBidModal(product)}
+      >
+        <Text style={styles.buttonText}>BID SEKARANG</Text>
+      </TouchableOpacity>
+    </View>
+  );
+});
 
 const styles = StyleSheet.create({
   section: {
@@ -767,6 +799,20 @@ const styles = StyleSheet.create({
   refreshText: {
     color: "#ff6b00",
     fontWeight: "bold"
+  },
+  loadMore: {
+    alignItems: "center",
+    backgroundColor: "#fff7f0",
+    borderColor: "#ffd5b5",
+    borderRadius: 24,
+    borderWidth: 1,
+    marginTop: 4,
+    paddingHorizontal: 20,
+    paddingVertical: 12,
+  },
+  loadMoreText: {
+    color: "#d95600",
+    fontWeight: "bold",
   },
   modalOverlay: {
     flex: 1,

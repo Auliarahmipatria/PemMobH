@@ -205,6 +205,11 @@ export default function CreateListingModal({
     return () => subscription.remove();
   }, [persistDraftNow]);
 
+  useEffect(() => () => {
+    priceRequest.current?.abort();
+    listingRequest.current?.abort();
+  }, []);
+
   useEffect(() => {
     if (!draftHydrated) return;
 
